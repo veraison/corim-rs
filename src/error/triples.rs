@@ -11,6 +11,8 @@ pub enum TriplesError {
     InvalidIpAddrType,
     InvalidMacAddrType,
     DigestAlreadyExists(String, HashAlgorithm),
+    CyclicTrustDependency,
+    CyclicDomainMembership,
     Unknown,
 }
 
@@ -41,6 +43,12 @@ impl std::fmt::Display for TriplesError {
             }
             Self::DigestAlreadyExists(label, alg) => {
                 write!(f, "{alg} digest for label {label} already exists")
+            }
+            Self::CyclicTrustDependency => {
+                write!(f, "trust dependency triples have cyclic dependency")
+            }
+            Self::CyclicDomainMembership => {
+                write!(f, "domain membership triples have cyclic dependency")
             }
             Self::Unknown => write!(f, "unknown TriplesError encountered"),
         }
