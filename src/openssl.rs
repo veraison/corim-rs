@@ -667,7 +667,7 @@ hU80ttXzJ7waTpoeCJsPxG2hzMuUkHMOLrZxNpwxH004vyaHpF9TYTeXCQ==
         use openssl::x509::{X509Name, X509};
 
         let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
-        for _ in 0..512 {
+        for _ in 0..4096 {
             let ec_key = EcKey::generate(&group).unwrap();
             let mut ctx = BigNumContext::new().unwrap();
             let mut x = BigNum::new().unwrap();
