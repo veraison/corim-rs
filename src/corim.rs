@@ -2020,6 +2020,8 @@ impl TryFrom<CoseSign1> for SignedCorim<'_> {
             return Err(CorimError::custom("CoseSign1 does not contain a payload"));
         }
 
+        sign1_check_crit(&value)?;
+
         sign1_check_content_type(&value).map_err(CorimError::custom)?;
 
         let alg = sign1_extract_alg(&value).map_err(CorimError::custom)?;
@@ -2216,6 +2218,66 @@ fn sign1_extract_x5chain(sign1: &CoseSign1) -> Result<Option<OneOrMore<Bytes>>, 
             .map(|certs| Some(OneOrMore::More(certs))),
         value => Err(invalid(format!("{:?}", value))),
     }
+}
+
+const CRIT: i64 = coset::iana::HeaderParameter::Crit as i64;
+
+const ALG: i64 = coset::iana::HeaderParameter::Alg as i64;
+const CONTENT_TYPE: i64 = coset::iana::HeaderParameter::ContentType as i64;
+const KID: i64 = coset::iana::HeaderParameter::Kid as i64;
+
+/// Header parameters processed when decoding and verifying a [SignedCorim]. A parameter listed
+/// in `crit` must be one of these.
+///
+/// RFC 9052 also defines IV (5) and Partial IV (6). They have no meaning for COSE_Sign1 and
+/// aren't processed, so `crit` listing them is rejected. RFC 9052 says labels 0 to 7 SHOULD be
+/// omitted from `crit` anyway.
+const PROCESSED_HEADER_PARAMETERS: &[i64] = &[ALG, CONTENT_TYPE, KID, META, X5CHAIN];
+
+/// Whether the protected header contains the header parameter `label`.
+fn protected_header_has(header: &coset::Header, label: i64) -> bool {
+    match label {
+        ALG => header.alg.is_some(),
+        CONTENT_TYPE => header.content_type.is_some(),
+        KID => !header.key_id.is_empty(),
+        label => header_value(header, &coset::Label::Int(label)).is_some(),
+    }
+}
+
+/// Process the `crit` header parameter (RFC 9052, section 3.1): it must be in the protected
+/// header, and every parameter it lists must be one this crate processes, and be in the
+/// protected header too.
+fn sign1_check_crit(sign1: &CoseSign1) -> Result<(), CorimError> {
+    let invalid = |msg: String| CorimError::InvalidCoseHeader(CRIT, "crit".to_string(), msg);
+
+    if !sign1.unprotected.crit.is_empty() {
+        return Err(invalid("must be in the protected header".to_string()));
+    }
+
+    for label in &sign1.protected.header.crit {
+        let processed = match label {
+            coset::RegisteredLabelWithPrivate::Assigned(p) => Some(p.to_i64()),
+            coset::RegisteredLabelWithPrivate::PrivateUse(i) => Some(*i),
+            coset::RegisteredLabelWithPrivate::Text(_) => None,
+        }
+        .filter(|label| PROCESSED_HEADER_PARAMETERS.contains(label));
+
+        let Some(processed) = processed else {
+            return Err(invalid(format!(
+                "critical header parameter {:?} is not supported",
+                label
+            )));
+        };
+
+        if !protected_header_has(&sign1.protected.header, processed) {
+            return Err(invalid(format!(
+                "critical header parameter {:?} is not in the protected header",
+                label
+            )));
+        }
+    }
+
+    Ok(())
 }
 
 #[derive(Debug, Default)]
@@ -3592,6 +3654,74 @@ mod tests {
         #[test]
         fn builder_rejects_empty_x5chain() {
             assert!(build(Some(OneOrMore::More(vec![]))).is_err());
+        }
+
+        #[test]
+        fn crit_with_processed_parameters_accepted() {
+            let mut sign1 = sign1();
+            sign1.protected.header.rest.push((X5CHAIN_LABEL, bstr(1)));
+            sign1.protected.header.crit = [
+                coset::iana::HeaderParameter::Alg,
+                coset::iana::HeaderParameter::ContentType,
+                coset::iana::HeaderParameter::Kid,
+                coset::iana::HeaderParameter::X5Chain,
+            ]
+            .map(coset::RegisteredLabelWithPrivate::Assigned)
+            .to_vec();
+            decode(sign1).unwrap();
+        }
+
+        #[test]
+        fn crit_with_parameter_not_in_protected_header_rejected() {
+            let x5chain_crit = vec![coset::RegisteredLabelWithPrivate::Assigned(
+                coset::iana::HeaderParameter::X5Chain,
+            )];
+            for x5chain_unprotected in [false, true] {
+                let mut sign1 = sign1();
+                if x5chain_unprotected {
+                    sign1.unprotected.rest.push((X5CHAIN_LABEL, bstr(1)));
+                }
+                sign1.protected.header.crit = x5chain_crit.clone();
+                let err = decode(sign1).unwrap_err();
+                assert!(
+                    matches!(err, CorimError::InvalidCoseHeader(CRIT, _, ref msg) if msg.contains("not in the protected header")),
+                    "unexpected error: {err}"
+                );
+            }
+        }
+
+        #[test]
+        fn crit_with_unprocessed_parameter_rejected() {
+            let unprocessed = [
+                coset::RegisteredLabelWithPrivate::Assigned(coset::iana::HeaderParameter::Iv),
+                coset::RegisteredLabelWithPrivate::Assigned(
+                    coset::iana::HeaderParameter::CwtClaims,
+                ),
+                coset::RegisteredLabelWithPrivate::PrivateUse(-65537),
+                coset::RegisteredLabelWithPrivate::Text("ext".to_string()),
+            ];
+            for label in unprocessed {
+                let mut sign1 = sign1();
+                sign1.protected.header.crit = vec![label];
+                let err = decode(sign1).unwrap_err();
+                assert!(
+                    matches!(err, CorimError::InvalidCoseHeader(CRIT, _, ref msg) if msg.contains("not supported")),
+                    "unexpected error: {err}"
+                );
+            }
+        }
+
+        #[test]
+        fn crit_in_unprotected_header_rejected() {
+            let mut sign1 = sign1();
+            sign1.unprotected.crit = vec![coset::RegisteredLabelWithPrivate::Assigned(
+                coset::iana::HeaderParameter::Alg,
+            )];
+            let err = decode(sign1).unwrap_err();
+            assert!(
+                matches!(err, CorimError::InvalidCoseHeader(CRIT, _, ref msg) if msg.contains("protected")),
+                "unexpected error: {err}"
+            );
         }
     }
 
