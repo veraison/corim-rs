@@ -1919,12 +1919,12 @@ pub trait CoseVerifier: CoseKeyOwner {
         if let Some(validity) = &signed.meta.signature_validity {
             let current_ts = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
-                .unwrap()
+                .map_err(|_| CorimError::custom("system clock is set before the UNIX epoch"))?
                 .as_secs();
 
             let not_after = validity.not_after.as_i128();
             if not_after < 0 {
-                return Err(CorimError::custom("nagative validity period bound"));
+                return Err(CorimError::custom("negative validity period bound"));
             }
 
             if current_ts > not_after as u64 {
@@ -1934,7 +1934,7 @@ pub trait CoseVerifier: CoseKeyOwner {
             if let Some(not_before) = &validity.not_before {
                 let not_before = not_before.as_i128();
                 if not_before < 0 {
-                    return Err(CorimError::custom("nagative validity period bound"));
+                    return Err(CorimError::custom("negative validity period bound"));
                 }
 
                 if current_ts < not_before as u64 {
