@@ -4271,6 +4271,10 @@ pub enum CoseAlgorithm {
     ES512 = -36,
     /// ECDSA w/ SHA-384
     ES384 = -35,
+    /// ECDSA using P-521 curve and SHA-512 (RFC 9864)
+    ESP512 = -52,
+    /// ECDSA using P-384 curve and SHA-384 (RFC 9864)
+    ESP384 = -51,
     /// ECDH SS w/ Concat KDF and AES Key Wrap w/ 256-bit key
     EcdhSsA256kw = -34,
     /// ECDH SS w/ Concat KDF and AES Key Wrap w/ 192-bit key
@@ -4313,6 +4317,8 @@ pub enum CoseAlgorithm {
     EdDSA = -8,
     /// ECDSA w/ SHA-256
     ES256 = -7,
+    /// ECDSA using P-256 curve and SHA-256 (RFC 9864)
+    ESP256 = -9,
     /// Direct use of CEK
     Direct = -6,
     /// AES Key Wrap w/ 256-bit key
@@ -4395,6 +4401,9 @@ impl From<CoseAlgorithm> for i64 {
             CoseAlgorithm::PS256 => -37,
             CoseAlgorithm::ES512 => -36,
             CoseAlgorithm::ES384 => -35,
+            CoseAlgorithm::ESP512 => -52,
+            CoseAlgorithm::ESP384 => -51,
+            CoseAlgorithm::ESP256 => -9,
             CoseAlgorithm::EcdhSsA256kw => -34,
             CoseAlgorithm::EcdhSsA192kw => -33,
             CoseAlgorithm::EcdhSsA128kw => -32,
@@ -4474,6 +4483,9 @@ impl TryFrom<i64> for CoseAlgorithm {
             -37 => Ok(CoseAlgorithm::PS256),
             -36 => Ok(CoseAlgorithm::ES512),
             -35 => Ok(CoseAlgorithm::ES384),
+            -52 => Ok(CoseAlgorithm::ESP512),
+            -51 => Ok(CoseAlgorithm::ESP384),
+            -9 => Ok(CoseAlgorithm::ESP256),
             -34 => Ok(CoseAlgorithm::EcdhSsA256kw),
             -33 => Ok(CoseAlgorithm::EcdhSsA192kw),
             -32 => Ok(CoseAlgorithm::EcdhSsA128kw),
@@ -4564,6 +4576,9 @@ impl TryFrom<&str> for CoseAlgorithm {
             "PS256" => Ok(CoseAlgorithm::PS256),
             "ES512" => Ok(CoseAlgorithm::ES512),
             "ES384" => Ok(CoseAlgorithm::ES384),
+            "ESP512" => Ok(CoseAlgorithm::ESP512),
+            "ESP384" => Ok(CoseAlgorithm::ESP384),
+            "ESP256" => Ok(CoseAlgorithm::ESP256),
             "ECDH-SS + A256KW" => Ok(CoseAlgorithm::EcdhSsA256kw),
             "ECDH-SS + A192KW" => Ok(CoseAlgorithm::EcdhSsA192kw),
             "ECDH-SS + A128KW" => Ok(CoseAlgorithm::EcdhSsA128kw),
@@ -4671,6 +4686,9 @@ impl Display for CoseAlgorithm {
             CoseAlgorithm::PS256 => "PS256",
             CoseAlgorithm::ES512 => "ES512",
             CoseAlgorithm::ES384 => "ES384",
+            CoseAlgorithm::ESP512 => "ESP512",
+            CoseAlgorithm::ESP384 => "ESP384",
+            CoseAlgorithm::ESP256 => "ESP256",
             CoseAlgorithm::EcdhSsA256kw => "ECDH-SS + A256KW",
             CoseAlgorithm::EcdhSsA192kw => "ECDH-SS + A192KW",
             CoseAlgorithm::EcdhSsA128kw => "ECDH-SS + A128KW",

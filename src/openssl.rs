@@ -23,9 +23,40 @@ use x509_parser::prelude::*;
 
 /// A limited implementation of a COSE signer using openssl crate that support EC2 keys, and
 /// enforces the recommendations in the COSE spec, i.e. ES256 w/ prime256v1, ES384 w/ secp384r1,
-/// and ES512 w/ secp521r1.
+/// and ES512 w/ secp521r1. The fully-specified ESP256, ESP384 and ESP512 (RFC 9864) are only
+/// used with these curves.
 pub struct OpensslSigner {
     key: CoseKey,
+}
+
+/// The digest of an ECDSA algorithm.
+fn ecdsa_digest(alg: CoseAlgorithm) -> Result<MessageDigest, CorimError> {
+    match alg {
+        CoseAlgorithm::ES256 | CoseAlgorithm::ESP256 => Ok(MessageDigest::sha256()),
+        CoseAlgorithm::ES384 | CoseAlgorithm::ESP384 => Ok(MessageDigest::sha384()),
+        CoseAlgorithm::ES512 | CoseAlgorithm::ESP512 => Ok(MessageDigest::sha512()),
+        other => Err(CorimError::Custom(format!(
+            "unexpected COSE algorithm {other}"
+        ))),
+    }
+}
+
+/// Check that a fully-specified ECDSA algorithm (RFC 9864) is used with its curve.
+fn check_ecdsa_curve(alg: CoseAlgorithm, crv: &CoseEllipticCurve) -> Result<(), CorimError> {
+    let required = match alg {
+        CoseAlgorithm::ESP256 => CoseEllipticCurve::P256,
+        CoseAlgorithm::ESP384 => CoseEllipticCurve::P384,
+        CoseAlgorithm::ESP512 => CoseEllipticCurve::P521,
+        _ => return Ok(()),
+    };
+
+    if *crv != required {
+        return Err(CorimError::InvalidCoseKey(format!(
+            "{alg} requires curve {required}, the key is on {crv}"
+        )));
+    }
+
+    Ok(())
 }
 
 /// Length in bytes of a field element (coordinate, private key and signature component) of an
@@ -181,16 +212,7 @@ impl From<openssl::error::ErrorStack> for CorimError {
 
 impl CoseSigner for OpensslSigner {
     fn sign(&self, alg: CoseAlgorithm, data: &[u8]) -> Result<Vec<u8>, CorimError> {
-        let message_digest = match alg {
-            CoseAlgorithm::ES256 => MessageDigest::sha256(),
-            CoseAlgorithm::ES384 => MessageDigest::sha384(),
-            CoseAlgorithm::ES512 => MessageDigest::sha512(),
-            other => {
-                return Err(CorimError::Custom(format!(
-                    "unexpected COSE algorithm {other}"
-                )))
-            }
-        };
+        let message_digest = ecdsa_digest(alg)?;
 
         let (size, key_number, group) = match self.key.kty {
             CoseKty::Ec2 => {
@@ -205,6 +227,7 @@ impl CoseSigner for OpensslSigner {
                     .crv
                     .as_ref()
                     .ok_or(CorimError::unset_mandatory_field("CoseKey", "crv"))?;
+                check_ecdsa_curve(alg, crv)?;
                 let group = match crv {
                     CoseEllipticCurve::P256 => EcGroup::from_curve_name(Nid::X9_62_PRIME256V1)?,
                     CoseEllipticCurve::P384 => EcGroup::from_curve_name(Nid::SECP384R1)?,
@@ -245,16 +268,7 @@ impl CoseVerifier for OpensslSigner {
         sig: &[u8],
         data: &[u8],
     ) -> Result<(), CorimError> {
-        let message_digest = match alg {
-            CoseAlgorithm::ES256 => MessageDigest::sha256(),
-            CoseAlgorithm::ES384 => MessageDigest::sha384(),
-            CoseAlgorithm::ES512 => MessageDigest::sha512(),
-            other => {
-                return Err(CorimError::Custom(format!(
-                    "unexpected COSE algorithm {other}"
-                )))
-            }
-        };
+        let message_digest = ecdsa_digest(alg)?;
 
         let (size, group, pub_key_bytes) = match self.key.kty {
             CoseKty::Ec2 => {
@@ -268,6 +282,7 @@ impl CoseVerifier for OpensslSigner {
                     .crv
                     .as_ref()
                     .ok_or(CorimError::unset_mandatory_field("CoseKey", "crv"))?;
+                check_ecdsa_curve(alg, crv)?;
                 let size = ec2_field_len(crv)? as usize;
 
                 if x.len() != size {
@@ -597,6 +612,52 @@ hU80ttXzJ7waTpoeCJsPxG2hzMuUkHMOLrZxNpwxH004vyaHpF9TYTeXCQ==
             .verify_signature(CoseAlgorithm::ES256, &[0u8; 32], b"data")
             .unwrap_err();
         assert!(matches!(err, CorimError::InvalidSignature));
+    }
+
+    #[test]
+    fn fully_specified_ecdsa_algorithms() {
+        use crate::corim::{CoseSigner as _, CoseVerifier as _};
+
+        let curves = [
+            (
+                Nid::X9_62_PRIME256V1,
+                CoseAlgorithm::ESP256,
+                CoseAlgorithm::ES256,
+            ),
+            (Nid::SECP384R1, CoseAlgorithm::ESP384, CoseAlgorithm::ES384),
+            (Nid::SECP521R1, CoseAlgorithm::ESP512, CoseAlgorithm::ES512),
+        ];
+
+        for (nid, esp, es) in curves {
+            assert_eq!(CoseAlgorithm::try_from(i64::from(esp)).unwrap(), esp);
+            assert_eq!(
+                CoseAlgorithm::try_from(esp.to_string().as_str()).unwrap(),
+                esp
+            );
+
+            let ec_key = EcKey::generate(&EcGroup::from_curve_name(nid).unwrap()).unwrap();
+            let signer =
+                OpensslSigner::private_key_from_pem(&ec_key.private_key_to_pem().unwrap()).unwrap();
+            let verifier =
+                OpensslSigner::public_key_from_pem(&ec_key.public_key_to_pem().unwrap()).unwrap();
+
+            let sig = signer.sign(esp, b"data").unwrap();
+            verifier.verify_signature(esp, &sig, b"data").unwrap();
+            // Same digest and curve as the polymorphic algorithm.
+            verifier.verify_signature(es, &sig, b"data").unwrap();
+
+            // A fully-specified algorithm is only used with its curve.
+            for (_, other, _) in curves.iter().filter(|(other, _, _)| *other != nid) {
+                assert!(matches!(
+                    signer.sign(*other, b"data"),
+                    Err(CorimError::InvalidCoseKey(_))
+                ));
+                assert!(matches!(
+                    verifier.verify_signature(*other, &sig, b"data"),
+                    Err(CorimError::InvalidCoseKey(_))
+                ));
+            }
+        }
     }
 
     #[test]
