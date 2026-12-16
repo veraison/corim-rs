@@ -2183,7 +2183,8 @@ fn header_value<'h>(
 /// Extract the x5chain header parameter (RFC 9360).
 ///
 /// x5chain may be carried in either the protected or the unprotected header bucket, but not
-/// in both. It is a bstr holding a single certificate, or an array of bstrs.
+/// in both. RFC 9360 encodes a single certificate as a bstr and several as an array of
+/// bstrs. A one-element array, which this crate's builder used to emit, is accepted too.
 fn sign1_extract_x5chain(sign1: &CoseSign1) -> Result<Option<OneOrMore<Bytes>>, CorimError> {
     let invalid = |msg: String| CorimError::InvalidCoseHeader(X5CHAIN, "x5chain".to_string(), msg);
 
@@ -2202,6 +2203,9 @@ fn sign1_extract_x5chain(sign1: &CoseSign1) -> Result<Option<OneOrMore<Bytes>>, 
 
     match value {
         ciborium::Value::Bytes(bytes) => Ok(Some(OneOrMore::One(bytes.as_slice().into()))),
+        ciborium::Value::Array(vec) if vec.is_empty() => Err(invalid(
+            "an empty array is not a certificate chain".to_string(),
+        )),
         ciborium::Value::Array(vec) => vec
             .iter()
             .map(|v| match v {
@@ -2253,7 +2257,23 @@ impl<'a> SignedCorimBuilder<'a> {
         self
     }
 
-    pub fn build_and_sign<S: CoseSigner>(self, signer: S) -> Result<SignedCorim<'a>, CorimError> {
+    pub fn build_and_sign<S: CoseSigner>(
+        mut self,
+        signer: S,
+    ) -> Result<SignedCorim<'a>, CorimError> {
+        // RFC 9360: a single certificate is encoded as a bstr, not as an array.
+        self.x5chain = match self.x5chain {
+            Some(OneOrMore::More(certs)) if certs.is_empty() => {
+                return Err(CorimError::custom(
+                    "x5chain must contain at least one certificate",
+                ))
+            }
+            Some(OneOrMore::More(mut certs)) if certs.len() == 1 => {
+                Some(OneOrMore::One(certs.remove(0)))
+            }
+            x5chain => x5chain,
+        };
+
         if self.alg.is_none() {
             return Err(CorimError::unset_mandatory_field("SignedCorim", "alg"));
         }
@@ -3532,6 +3552,46 @@ mod tests {
                 .rest
                 .push((X5CHAIN_LABEL, ciborium::Value::Text("cert".into())));
             assert_x5chain_error(decode(sign1).unwrap_err(), "Text");
+        }
+
+        #[test]
+        fn x5chain_single_element_array_accepted() {
+            let mut sign1 = sign1();
+            sign1
+                .protected
+                .header
+                .rest
+                .push((X5CHAIN_LABEL, ciborium::Value::Array(vec![bstr(1)])));
+            let signed = decode(sign1).unwrap();
+            assert_eq!(signed.x5chain, Some(OneOrMore::More(vec![cert(1)])));
+        }
+
+        #[test]
+        fn x5chain_empty_array_rejected() {
+            let mut sign1 = sign1();
+            sign1
+                .unprotected
+                .rest
+                .push((X5CHAIN_LABEL, ciborium::Value::Array(vec![])));
+            assert_x5chain_error(decode(sign1).unwrap_err(), "empty array");
+        }
+
+        #[test]
+        fn builder_encodes_single_certificate_as_bstr() {
+            let signed = build(Some(OneOrMore::More(vec![cert(1)]))).unwrap();
+            assert_eq!(signed.x5chain, Some(OneOrMore::One(cert(1))));
+
+            let sign1 = CoseSign1::from(signed);
+            assert_eq!(
+                header_value(&sign1.protected.header, &X5CHAIN_LABEL),
+                Some(&bstr(1))
+            );
+            decode(sign1).unwrap();
+        }
+
+        #[test]
+        fn builder_rejects_empty_x5chain() {
+            assert!(build(Some(OneOrMore::More(vec![]))).is_err());
         }
     }
 
