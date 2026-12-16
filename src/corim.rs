@@ -3205,47 +3205,43 @@ mod tests {
         }
     }
 
+    /// Signs with a fixed signature, and accepts any signature.
+    struct FakeSigner {}
+
+    impl CoseKeyOwner for FakeSigner {
+        fn to_cose_key(&self) -> CoseKey {
+            CoseKey {
+                kty: crate::core::CoseKty::Ec2,
+                kid: None,
+                alg: Some(crate::core::CoseAlgorithm::ES256),
+                key_ops: Some(vec![
+                    crate::core::CoseKeyOperation::Sign,
+                    crate::core::CoseKeyOperation::Verify,
+                ]),
+                base_iv: None,
+                crv: None,
+                x: None,
+                y: None,
+                d: None,
+                k: None,
+            }
+        }
+    }
+
+    impl CoseSigner for FakeSigner {
+        fn sign(&self, _: CoseAlgorithm, _: &[u8]) -> Result<Vec<u8>, CorimError> {
+            Ok(vec![0xde, 0xad, 0xbe, 0xef])
+        }
+    }
+
+    impl CoseVerifier for FakeSigner {
+        fn verify_signature(&self, _: CoseAlgorithm, _: &[u8], _: &[u8]) -> Result<(), CorimError> {
+            Ok(())
+        }
+    }
+
     #[test]
     fn test_signed_deserialize_and_verify() {
-        struct FakeSigner {}
-
-        impl CoseKeyOwner for FakeSigner {
-            fn to_cose_key(&self) -> CoseKey {
-                CoseKey {
-                    kty: crate::core::CoseKty::Ec2,
-                    kid: None,
-                    alg: Some(crate::core::CoseAlgorithm::ES256),
-                    key_ops: Some(vec![
-                        crate::core::CoseKeyOperation::Sign,
-                        crate::core::CoseKeyOperation::Verify,
-                    ]),
-                    base_iv: None,
-                    crv: None,
-                    x: None,
-                    y: None,
-                    d: None,
-                    k: None,
-                }
-            }
-        }
-
-        impl CoseSigner for FakeSigner {
-            fn sign(&self, _: CoseAlgorithm, _: &[u8]) -> Result<Vec<u8>, CorimError> {
-                Ok(vec![0xde, 0xad, 0xbe, 0xef])
-            }
-        }
-
-        impl CoseVerifier for FakeSigner {
-            fn verify_signature(
-                &self,
-                _: CoseAlgorithm,
-                _: &[u8],
-                _: &[u8],
-            ) -> Result<(), CorimError> {
-                Ok(())
-            }
-        }
-
         let env = EnvironmentMapBuilder::default()
             .instance(InstanceIdTypeChoice::Bytes(
                 [0x01, 0x02, 0x03].as_slice().into(),
