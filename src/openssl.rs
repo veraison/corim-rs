@@ -28,14 +28,18 @@ pub struct OpensslSigner {
     key: CoseKey,
 }
 
-fn x509_ec_coordinate_len(crv: &CoseEllipticCurve) -> Result<i32, CorimError> {
+/// Length in bytes of a field element (coordinate, private key and signature component) of an
+/// EC2 curve. RFC 9053 requires x, y and d to be encoded at this length, keeping leading zeros.
+fn ec2_field_len(crv: &CoseEllipticCurve) -> Result<i32, CorimError> {
     match crv {
         CoseEllipticCurve::P256 => Ok(32),
         CoseEllipticCurve::P384 => Ok(48),
         CoseEllipticCurve::P521 => Ok(66),
-        other => Err(CorimError::X5chain(X5chainError::UnsupportedKeyType(
-            format!("unsupported EC curve {other}"),
-        ))),
+        other => Err(CorimError::InvalidFieldValue(
+            "CoseKey".to_string(),
+            "crv".to_string(),
+            other.to_string(),
+        )),
     }
 }
 
@@ -53,6 +57,7 @@ impl OpensslSigner {
             ))),
             None => Err(CorimError::custom("could not get EC curve from key")),
         }?;
+        let field_len = ec2_field_len(&crv)?;
 
         Ok(Self {
             key: CoseKey {
@@ -61,7 +66,7 @@ impl OpensslSigner {
                 crv: Some(crv),
                 x: None,
                 y: None,
-                d: Some(ec_key.private_key().to_vec().into()),
+                d: Some(ec_key.private_key().to_vec_padded(field_len)?.into()),
                 key_ops: None,
                 base_iv: None,
                 k: None,
@@ -84,6 +89,7 @@ impl OpensslSigner {
             ))),
             None => Err(CorimError::custom("could not get EC curve from key")),
         }?;
+        let field_len = ec2_field_len(&crv)?;
 
         let ec_point = ec_key.public_key();
 
@@ -98,8 +104,8 @@ impl OpensslSigner {
                 kty: CoseKty::Ec2,
                 alg: None,
                 crv: Some(crv),
-                x: Some(x.to_vec().into()),
-                y: Some(y.to_vec().into()),
+                x: Some(x.to_vec_padded(field_len)?.into()),
+                y: Some(y.to_vec_padded(field_len)?.into()),
                 d: None,
                 key_ops: None,
                 base_iv: None,
@@ -128,7 +134,7 @@ impl OpensslSigner {
                 "could not get EC curve from key".into(),
             ))),
         }?;
-        let coordinate_len = x509_ec_coordinate_len(&crv)?;
+        let coordinate_len = ec2_field_len(&crv)?;
 
         let ec_point = ec_key.public_key();
 
@@ -186,7 +192,7 @@ impl CoseSigner for OpensslSigner {
             }
         };
 
-        let (key_bytes, key_number, group) = match self.key.kty {
+        let (size, key_number, group) = match self.key.kty {
             CoseKty::Ec2 => {
                 let key_bytes = self
                     .key
@@ -194,12 +200,12 @@ impl CoseSigner for OpensslSigner {
                     .as_ref()
                     .ok_or_else(|| CorimError::custom("key missing private component d"))?;
                 let key_number = BigNum::from_slice(key_bytes).map_err(CorimError::custom)?;
-                let group = match self
+                let crv = self
                     .key
                     .crv
                     .as_ref()
-                    .ok_or(CorimError::unset_mandatory_field("CoseKey", "crv"))?
-                {
+                    .ok_or(CorimError::unset_mandatory_field("CoseKey", "crv"))?;
+                let group = match crv {
                     CoseEllipticCurve::P256 => EcGroup::from_curve_name(Nid::X9_62_PRIME256V1)?,
                     CoseEllipticCurve::P384 => EcGroup::from_curve_name(Nid::SECP384R1)?,
                     CoseEllipticCurve::P521 => EcGroup::from_curve_name(Nid::SECP521R1)?,
@@ -211,7 +217,7 @@ impl CoseSigner for OpensslSigner {
                         ));
                     }
                 };
-                (key_bytes, key_number, group)
+                (ec2_field_len(crv)?, key_number, group)
             }
             other => return Err(CorimError::Custom(format!("unsupported key type {other}"))),
         };
@@ -226,7 +232,6 @@ impl CoseSigner for OpensslSigner {
         let der_sig = signer.sign_to_vec()?;
         let priv_comp = EcdsaSig::from_der(&der_sig)?;
 
-        let size: i32 = key_bytes.len() as i32;
         let mut s = priv_comp.r().to_vec_padded(size)?;
         s.append(&mut priv_comp.s().to_vec_padded(size)?);
         Ok(s)
@@ -258,11 +263,29 @@ impl CoseVerifier for OpensslSigner {
                     .x
                     .as_ref()
                     .ok_or_else(|| CorimError::custom("key missing public component x"))?;
+                let crv = self
+                    .key
+                    .crv
+                    .as_ref()
+                    .ok_or(CorimError::unset_mandatory_field("CoseKey", "crv"))?;
+                let size = ec2_field_len(crv)? as usize;
+
+                if x.len() != size {
+                    return Err(CorimError::InvalidCoseKey(format!(
+                        "x is {} bytes, expected {size}",
+                        x.len()
+                    )));
+                }
                 let mut x = x.to_vec();
-                let size = x.len();
 
                 let pub_key_bytes = if self.key.y.as_ref().is_some_and(|y| !y.is_empty()) {
                     let mut y = self.key.y.as_ref().unwrap().to_vec();
+                    if y.len() != size {
+                        return Err(CorimError::InvalidCoseKey(format!(
+                            "y is {} bytes, expected {size}",
+                            y.len()
+                        )));
+                    }
                     let mut pub_key_bytes = vec![4]; // SEC1 EC2 no point compression
                     pub_key_bytes.append(&mut x);
                     pub_key_bytes.append(&mut y);
@@ -273,12 +296,7 @@ impl CoseVerifier for OpensslSigner {
                     pub_key_bytes
                 };
 
-                let group = match self
-                    .key
-                    .crv
-                    .as_ref()
-                    .ok_or(CorimError::unset_mandatory_field("CoseKey", "crv"))?
-                {
+                let group = match crv {
                     CoseEllipticCurve::P256 => EcGroup::from_curve_name(Nid::X9_62_PRIME256V1)?,
                     CoseEllipticCurve::P384 => EcGroup::from_curve_name(Nid::SECP384R1)?,
                     CoseEllipticCurve::P521 => EcGroup::from_curve_name(Nid::SECP521R1)?,
@@ -582,13 +600,64 @@ hU80ttXzJ7waTpoeCJsPxG2hzMuUkHMOLrZxNpwxH004vyaHpF9TYTeXCQ==
     }
 
     #[test]
+    fn pem_keys_with_leading_zero_components_sign_and_verify() {
+        use crate::corim::{CoseSigner as _, CoseVerifier as _};
+
+        let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
+        let (mut short_d, mut short_xy) = (false, false);
+
+        for _ in 0..4096 {
+            let ec_key = EcKey::generate(&group).unwrap();
+            let mut ctx = BigNumContext::new().unwrap();
+            let mut x = BigNum::new().unwrap();
+            let mut y = BigNum::new().unwrap();
+            ec_key
+                .public_key()
+                .affine_coordinates_gfp(&group, &mut x, &mut y, &mut ctx)
+                .unwrap();
+
+            let d_is_short = ec_key.private_key().to_vec().len() < 32;
+            let xy_is_short = x.to_vec().len() < 32 || y.to_vec().len() < 32;
+            if !(d_is_short && !short_d || xy_is_short && !short_xy) {
+                continue;
+            }
+            short_d |= d_is_short;
+            short_xy |= xy_is_short;
+
+            let signer =
+                OpensslSigner::private_key_from_pem(&ec_key.private_key_to_pem().unwrap()).unwrap();
+            let verifier =
+                OpensslSigner::public_key_from_pem(&ec_key.public_key_to_pem().unwrap()).unwrap();
+            let cose_key = verifier.to_cose_key();
+            assert_eq!(signer.to_cose_key().d.unwrap().len(), 32);
+            assert_eq!(cose_key.x.as_ref().unwrap().len(), 32);
+            assert_eq!(cose_key.y.as_ref().unwrap().len(), 32);
+
+            // Several signatures, so that short r and s are covered as well.
+            for i in 0..64u8 {
+                let sig = signer.sign(CoseAlgorithm::ES256, &[i]).unwrap();
+                assert_eq!(sig.len(), 64);
+                verifier
+                    .verify_signature(CoseAlgorithm::ES256, &sig, &[i])
+                    .unwrap();
+            }
+
+            if short_d && short_xy {
+                return;
+            }
+        }
+
+        panic!("did not generate EC keys with leading-zero components");
+    }
+
+    #[test]
     fn public_key_from_x509_pads_ec_coordinates() {
         use openssl::asn1::Asn1Time;
         use openssl::hash::MessageDigest;
         use openssl::x509::{X509Name, X509};
 
         let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
-        for _ in 0..512 {
+        for _ in 0..4096 {
             let ec_key = EcKey::generate(&group).unwrap();
             let mut ctx = BigNumContext::new().unwrap();
             let mut x = BigNum::new().unwrap();
