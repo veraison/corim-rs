@@ -89,9 +89,9 @@ use crate::{
     core::{RawValueType, TaggedBytes},
     triples::{EnvironmentMap, MeasuredElementTypeChoice, MeasurementMap, MeasurementValuesMap},
     AttestKeyTripleRecord, ComidError, ConditionalEndorsementSeriesTripleRecord,
-    ConditionalEndorsementTripleRecord, CoswidTripleRecord, DomainDependencyTripleRecord,
-    DomainMembershipTripleRecord, Empty as _, EndorsedTripleRecord, ExtensionMap, ExtensionValue,
-    IdentityTripleRecord, Integer, ReferenceTripleRecord, Result, Text, Tstr, Uint, Uri, UuidType,
+    ConditionalEndorsementTripleRecord, CoswidTripleRecord, DomainMembershipTripleRecord,
+    Empty as _, EndorsedTripleRecord, ExtensionMap, ExtensionValue, IdentityTripleRecord, Integer,
+    ReferenceTripleRecord, Result, Text, TrustDependencyTripleRecord, Tstr, Uint, Uri, UuidType,
 };
 use derive_more::{Constructor, From};
 use serde::{
@@ -1435,8 +1435,8 @@ pub struct TriplesMap<'a> {
     /// Optional attestation key triples containing cryptographic keys
     pub attest_key_triples: Option<Vec<AttestKeyTripleRecord<'a>>>,
 
-    /// Optional domain dependency triples describing relationships between domains
-    pub dependency_triples: Option<Vec<DomainDependencyTripleRecord<'a>>>,
+    /// Optional trust dependency triples describing relationships between domains
+    pub dependency_triples: Option<Vec<TrustDependencyTripleRecord<'a>>>,
 
     /// Optional domain membership triples describing domain associations
     pub membership_triples: Option<Vec<DomainMembershipTripleRecord<'a>>>,
@@ -1600,7 +1600,7 @@ impl<'de> Deserialize<'de> for TriplesMap<'_> {
                             }
                             Some("dependency-triples") => {
                                 builder = builder.dependency_triples(
-                                    map.next_value::<Vec<DomainDependencyTripleRecord>>()?,
+                                    map.next_value::<Vec<TrustDependencyTripleRecord>>()?,
                                 );
                             }
                             Some("membership-triples") => {
@@ -1654,7 +1654,7 @@ impl<'de> Deserialize<'de> for TriplesMap<'_> {
                             }
                             Some(4) => {
                                 builder = builder.dependency_triples(
-                                    map.next_value::<Vec<DomainDependencyTripleRecord>>()?,
+                                    map.next_value::<Vec<TrustDependencyTripleRecord>>()?,
                                 );
                             }
                             Some(5) => {
@@ -1706,7 +1706,7 @@ pub struct TriplesMapBuilder<'a> {
     endorsed_triples: Option<Vec<EndorsedTripleRecord<'a>>>,
     identity_triples: Option<Vec<IdentityTripleRecord<'a>>>,
     attest_key_triples: Option<Vec<AttestKeyTripleRecord<'a>>>,
-    dependency_triples: Option<Vec<DomainDependencyTripleRecord<'a>>>,
+    dependency_triples: Option<Vec<TrustDependencyTripleRecord<'a>>>,
     membership_triples: Option<Vec<DomainMembershipTripleRecord<'a>>>,
     coswid_triples: Option<Vec<CoswidTripleRecord<'a>>>,
     conditional_endorsement_series_triples:
@@ -1828,7 +1828,7 @@ impl<'a> TriplesMapBuilder<'a> {
     /// # Returns
     ///
     /// Returns self for method chaining
-    pub fn dependency_triples(mut self, value: Vec<DomainDependencyTripleRecord<'a>>) -> Self {
+    pub fn dependency_triples(mut self, value: Vec<TrustDependencyTripleRecord<'a>>) -> Self {
         self.dependency_triples = Some(value);
         self
     }
@@ -1958,6 +1958,18 @@ impl<'a> TriplesMapBuilder<'a> {
             Err(ComidError::EmptyTriplesMap)?;
         }
 
+        if let Some(tdts) = &self.dependency_triples {
+            if TrustDependencyTripleRecord::contains_cycle(tdts) {
+                return Err(crate::TriplesError::CyclicTrustDependency.into());
+            }
+        }
+
+        if let Some(dms) = &self.membership_triples {
+            if DomainMembershipTripleRecord::contains_cycle(dms) {
+                return Err(crate::TriplesError::CyclicDomainMembership.into());
+            }
+        }
+
         Ok(TriplesMap {
             reference_triples: self.reference_triples,
             endorsed_triples: self.endorsed_triples,
@@ -1980,8 +1992,8 @@ mod tests {
     use crate::{
         test::SerdeTestCase,
         triples::{
-            ConditionalSeriesRecord, DomainTypeChoice, MeasurementValuesMapBuilder,
-            StatefulEnvironmentRecord, SvnTypeChoice,
+            ConditionalSeriesRecord, MeasurementValuesMapBuilder, StatefulEnvironmentRecord,
+            SvnTypeChoice,
         },
         CryptoKeyTypeChoice, EnvironmentMapBuilder, InstanceIdTypeChoice, TextOrBytesSized,
         TriplesRecordCondition,
@@ -2228,6 +2240,13 @@ mod tests {
             .build()
             .unwrap();
 
+        let env2 = EnvironmentMapBuilder::default()
+            .instance(InstanceIdTypeChoice::Bytes(
+                [0x02, 0x03, 0x04].as_slice().into(),
+            ))
+            .build()
+            .unwrap();
+
         let mvals = MeasurementValuesMapBuilder::default()
             .svn(SvnTypeChoice::Svn(1.into()))
             .build()
@@ -2270,13 +2289,13 @@ mod tests {
                     authorized_by: Some(vec![crypto_key.clone()]),
                 })
             }])
-            .dependency_triples(vec![DomainDependencyTripleRecord{
-                domain_choice: DomainTypeChoice::Oid("1.2.3.4".try_into().unwrap()),
-                environment_map: vec![env.clone()],
+            .dependency_triples(vec![TrustDependencyTripleRecord{
+                domain_id: env2.clone(),
+                trustees: vec![env.clone()],
             }])
             .membership_triples(vec![DomainMembershipTripleRecord{
-                domain_choice: DomainTypeChoice::Oid("1.2.3.4".try_into().unwrap()),
-                environment_map: vec![env.clone()],
+                domain_id: env2.clone(),
+                members: vec![env.clone()],
             }])
             .coswid_triples(vec![CoswidTripleRecord{
                 environment_map: env.clone(),
@@ -2384,9 +2403,11 @@ mod tests {
               0x04, // key: 4 [dependency-triples]
               0x81, // value: array(1)
                 0x82, // [0]array(2) [domain-dependency-triple-record]
-                  0xd8, 0x6f, // [0]tag(111) [oid]
-                    0x43, // bstr(3)
-                      0x2a, 0x03, 0x04,
+                  0xa1, // [0]map(1) [environment]
+                    0x01, // key: 1 [instance]
+                    0xd9, 0x02, 0x30, // value: tag(560) [tagged-bytes]
+                      0x43, // bstr(3)
+                        0x02, 0x03, 0x04,
                   0x81, // [1]array(1)
                     0xa1, // [1]map(1) [environment-map]
                       0x01, // key: 1 [instance]
@@ -2396,9 +2417,11 @@ mod tests {
               0x05, // key: 5 [membership-triples]
               0x81, // value: array(1)
                 0x82, // [0]array(2) [domain-membership-triple-record]
-                  0xd8, 0x6f, // [0]tag(111) [oid]
-                    0x43, // bstr(3)
-                      0x2a, 0x03, 0x04,
+                  0xa1, // [0]map(1) [environment-map]
+                    0x01, // key: 1 [instance]
+                    0xd9, 0x02, 0x30, // value: tag(560) [tagged-bytes]
+                      0x43, // bstr(3)
+                        0x02, 0x03, 0x04,
                   0x81, // [1]array(1)
                     0xa1, // [0]map(1) [environment-map]
                       0x01, // key: 1 [instance]
@@ -2486,7 +2509,7 @@ mod tests {
 
         let actual_json = serde_json::to_string(&triples_map).unwrap();
 
-        let expected_json = r#"{"reference-triples":[[{"instance":{"type":"bytes","value":"AQID"}},[{"mval":{"svn":1}}]]],"endorsed-triples":[[{"instance":{"type":"bytes","value":"AQID"}},[{"mval":{"svn":1}}]]],"identity-triples":[[{"instance":{"type":"bytes","value":"AQID"}},[{"type":"bytes","value":"BAUG"}],{"mkey":"foo","authorized-by":[{"type":"bytes","value":"BAUG"}]}]],"attest-key-triples":[[{"instance":{"type":"bytes","value":"AQID"}},[{"type":"bytes","value":"BAUG"}],{"mkey":"foo","authorized-by":[{"type":"bytes","value":"BAUG"}]}]],"dependency-triples":[[{"type":"oid","value":"1.2.3.4"},[{"instance":{"type":"bytes","value":"AQID"}}]]],"membership-triples":[[{"type":"oid","value":"1.2.3.4"},[{"instance":{"type":"bytes","value":"AQID"}}]]],"coswid-triples":[[{"instance":{"type":"bytes","value":"AQID"}},["bar"]]],"conditional-endorsement-series-triples":[[[{"instance":{"type":"bytes","value":"AQID"}},[{"mval":{"svn":1}}]],[[[{"mval":{"svn":1}}],[{"mval":{"svn":1}}]]]]],"conditional-endorsement-triples":[[[[{"instance":{"type":"bytes","value":"AQID"}},[{"mval":{"svn":1}}]]],[[{"instance":{"type":"bytes","value":"AQID"}},[{"mval":{"svn":1}}]]]]],"1337":true}"#;
+        let expected_json = r#"{"reference-triples":[[{"instance":{"type":"bytes","value":"AQID"}},[{"mval":{"svn":1}}]]],"endorsed-triples":[[{"instance":{"type":"bytes","value":"AQID"}},[{"mval":{"svn":1}}]]],"identity-triples":[[{"instance":{"type":"bytes","value":"AQID"}},[{"type":"bytes","value":"BAUG"}],{"mkey":"foo","authorized-by":[{"type":"bytes","value":"BAUG"}]}]],"attest-key-triples":[[{"instance":{"type":"bytes","value":"AQID"}},[{"type":"bytes","value":"BAUG"}],{"mkey":"foo","authorized-by":[{"type":"bytes","value":"BAUG"}]}]],"dependency-triples":[[{"instance":{"type":"bytes","value":"AgME"}},[{"instance":{"type":"bytes","value":"AQID"}}]]],"membership-triples":[[{"instance":{"type":"bytes","value":"AgME"}},[{"instance":{"type":"bytes","value":"AQID"}}]]],"coswid-triples":[[{"instance":{"type":"bytes","value":"AQID"}},["bar"]]],"conditional-endorsement-series-triples":[[[{"instance":{"type":"bytes","value":"AQID"}},[{"mval":{"svn":1}}]],[[[{"mval":{"svn":1}}],[{"mval":{"svn":1}}]]]]],"conditional-endorsement-triples":[[[[{"instance":{"type":"bytes","value":"AQID"}},[{"mval":{"svn":1}}]]],[[{"instance":{"type":"bytes","value":"AQID"}},[{"mval":{"svn":1}}]]]]],"1337":true}"#;
 
         assert_eq!(actual_json, expected_json);
     }
