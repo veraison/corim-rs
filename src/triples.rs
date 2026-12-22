@@ -12,7 +12,7 @@
 //! - Identity triples ([`IdentityTripleRecord`]): Associate keys with environments
 //! - Endorsement triples ([`EndorsedTripleRecord`]): Express verification requirements
 //! - Attestation key triples ([`AttestKeyTripleRecord`]): Define keys for attestation
-//! - Domain dependency triples ([`DomainDependencyTripleRecord`]): Express domain relationships
+//! - Domain dependency triples ([`TrustDependencyTripleRecord`]): Express domain relationships
 //! - Domain membership triples ([`DomainMembershipTripleRecord`]): Define domain membership
 //! - CoSWID triples ([`CoswidTripleRecord`]): Link to software identification tags
 //! - Conditional endorsement triples ([`ConditionalEndorsementTripleRecord`]): Complex verification
@@ -110,8 +110,8 @@ use crate::{
 };
 use derive_more::{Constructor, From};
 use serde::{
-    de::{self, SeqAccess, Visitor},
-    ser::{self, SerializeMap, SerializeSeq},
+    de::{self, Error as _, SeqAccess, Visitor},
+    ser::{self, Error as _, SerializeMap, SerializeSeq},
     Deserialize, Deserializer, Serialize, Serializer,
 };
 
@@ -4535,244 +4535,131 @@ impl<'de, 'a> Deserialize<'de> for AttestKeyTripleRecord<'a> {
 /// Record describing dependencies between domains and environments
 #[derive(Debug, From, Constructor, PartialEq, Eq, PartialOrd, Ord, Clone)]
 #[repr(C)]
-pub struct DomainDependencyTripleRecord<'a> {
+pub struct TrustDependencyTripleRecord<'a> {
     /// Domain identifier
-    pub domain_choice: DomainTypeChoice<'a>,
+    pub domain_id: DomainType<'a>,
     /// One or more dependent environments
-    pub environment_map: Vec<EnvironmentMap<'a>>,
+    pub trustees: Vec<DomainType<'a>>,
+}
+
+impl<'a> TrustDependencyTripleRecord<'a> {
+    fn acyclic(&self) -> Result<()> {
+        if graph::Graph::create(&[(&self.domain_id, self.trustees.as_slice())][..]).contains_cycle()
+        {
+            Err(TriplesError::CyclicTrustDependency.into())
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn contains_cycle(tdts: &[Self]) -> bool {
+        let arr: Vec<(&DomainType, &[DomainType])> = tdts
+            .iter()
+            .map(|dm| (&dm.domain_id, dm.trustees.as_slice()))
+            .collect();
+        graph::Graph::create(arr.as_slice()).contains_cycle()
+    }
 }
 
 // Need to implement Serialize / Deserialize here.
-impl Serialize for DomainDependencyTripleRecord<'_> {
+impl Serialize for TrustDependencyTripleRecord<'_> {
     fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
     where
         S: Serializer,
     {
+        self.acyclic().map_err(S::Error::custom)?;
+        if self.trustees.is_empty() {
+            return Err(serde::ser::Error::custom(
+                "trustees must be non-empty in TDT",
+            ));
+        }
         let mut seq = serializer.serialize_seq(Some(2))?;
-        seq.serialize_element(&self.domain_choice)?;
-        seq.serialize_element(&self.environment_map)?;
+        seq.serialize_element(&self.domain_id)?;
+        seq.serialize_element(&self.trustees)?;
         seq.end()
     }
 }
 
-impl<'de> Deserialize<'de> for DomainDependencyTripleRecord<'_> {
+impl<'de> Deserialize<'de> for TrustDependencyTripleRecord<'_> {
     fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
     where
         D: Deserializer<'de>,
     {
-        struct DomainDependencyTripleRecordVisitor<'a> {
+        struct TrustDependencyTripleRecordVisitor<'a> {
             marker: PhantomData<&'a str>,
         }
 
-        impl<'de, 'a> Visitor<'de> for DomainDependencyTripleRecordVisitor<'a> {
-            type Value = DomainDependencyTripleRecord<'a>;
+        impl<'de, 'a> Visitor<'de> for TrustDependencyTripleRecordVisitor<'a> {
+            type Value = TrustDependencyTripleRecord<'a>;
 
             fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
-                formatter.write_str("A sequence of [DomainTypeChoice, Vec<EnvironmentMap>]")
+                formatter.write_str("A sequence of [DomainTypeChoice, Vec<+EnvironmentMap>]")
             }
 
             fn visit_seq<A>(
                 self,
                 mut seq: A,
-            ) -> std::result::Result<DomainDependencyTripleRecord<'a>, A::Error>
+            ) -> std::result::Result<TrustDependencyTripleRecord<'a>, A::Error>
             where
                 A: SeqAccess<'de>,
             {
                 let domain_choice = seq
-                    .next_element::<DomainTypeChoice>()?
+                    .next_element::<DomainType>()?
                     .ok_or_else(|| serde::de::Error::invalid_length(0, &self))?;
                 let environment_map = seq
                     .next_element::<Vec<EnvironmentMap>>()?
-                    .ok_or_else(|| serde::de::Error::invalid_length(0, &self))?;
-                Ok(DomainDependencyTripleRecord::new(
+                    .ok_or_else(|| serde::de::Error::invalid_length(0, &self))
+                    .and_then(|v| {
+                        if v.is_empty() {
+                            Err(serde::de::Error::invalid_length(0, &self))
+                        } else {
+                            Ok(v)
+                        }
+                    })?;
+                Ok(TrustDependencyTripleRecord::new(
                     domain_choice,
                     environment_map,
                 ))
             }
         }
 
-        deserializer.deserialize_seq(DomainDependencyTripleRecordVisitor {
+        let tdt = deserializer.deserialize_seq(TrustDependencyTripleRecordVisitor {
             marker: PhantomData,
-        })
+        })?;
+        tdt.acyclic().map_err(D::Error::custom)?;
+        Ok(tdt)
     }
 }
 
-/// Types of domain identifiers
-#[derive(Debug, Serialize, From, PartialEq, Eq, PartialOrd, Ord, Clone)]
-#[serde(untagged)]
-pub enum DomainTypeChoice<'a> {
-    /// Unsigned integer identifier
-    Uint(Uint),
-    /// Text string identifier
-    Text(Text<'a>),
-    /// UUID identifier
-    Uuid(TaggedUuidType),
-    /// Object Identifier (OID)
-    Oid(OidType),
-    /// Extensions
-    Extension(ExtensionValue<'a>),
-}
-
-impl DomainTypeChoice<'_> {
-    pub fn as_uint(&self) -> Option<Integer> {
-        match self {
-            Self::Uint(value) => Some(*value),
-            _ => None,
-        }
-    }
-
-    pub fn as_text(&self) -> Option<&str> {
-        match self {
-            Self::Text(value) => Some(value),
-            _ => None,
-        }
-    }
-
-    pub fn as_uuid_bytes(&self) -> Option<&[u8]> {
-        match self {
-            Self::Uuid(value) => Some(value.as_ref().as_ref()),
-            _ => None,
-        }
-    }
-
-    pub fn as_oid_bytes(&self) -> Option<&[u8]> {
-        match self {
-            Self::Oid(value) => Some(value.as_ref()),
-            _ => None,
-        }
-    }
-}
-
-impl<'de> Deserialize<'de> for DomainTypeChoice<'_> {
-    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        if deserializer.is_human_readable() {
-            match serde_json::Value::deserialize(deserializer)? {
-                serde_json::Value::Object(map) => {
-                    if map.contains_key("type") && map.contains_key("value") && map.len() == 2 {
-                        let value = match &map["value"] {
-                            serde_json::Value::String(s) => Ok(s),
-                            v => Err(de::Error::custom(format!(
-                                "value must be a string, got {v:?}"
-                            ))),
-                        }?;
-
-                        match &map["type"] {
-                            serde_json::Value::String(typ) => match typ.as_str() {
-                                "oid" => Ok(DomainTypeChoice::Oid(OidType::from(
-                                    ObjectIdentifier::try_from(value.as_str())
-                                        .map_err(|_| de::Error::custom("invalid OID bytes"))?,
-                                ))),
-                                "uuid" => Ok(DomainTypeChoice::Uuid(TaggedUuidType::from(
-                                    UuidType::try_from(value.as_str())
-                                        .map_err(|_| de::Error::custom("invalid UUID bytes"))?,
-                                ))),
-                                s => Err(de::Error::custom(format!(
-                                    "unexpected type {s} for DomainTypeChoice"
-                                ))),
-                            },
-                            v => Err(de::Error::custom(format!(
-                                "type must be as string, got {v:?}"
-                            ))),
-                        }
-                    } else if map.contains_key("tag") && map.contains_key("value") && map.len() == 2
-                    {
-                        match &map["tag"] {
-                            serde_json::Value::Number(n) => match n.as_u64() {
-                                Some(u) => Ok(DomainTypeChoice::Extension(ExtensionValue::Tag(
-                                    u,
-                                    Box::new(
-                                        ExtensionValue::try_from(map["value"].clone())
-                                            .map_err(de::Error::custom)?,
-                                    ),
-                                ))),
-                                None => Err(de::Error::custom(format!(
-                                    "a number must be an unsinged integer, got {n:?}"
-                                ))),
-                            },
-                            v => Err(de::Error::custom(format!("invalid tag {v:?}"))),
-                        }
-                    } else {
-                        Ok(DomainTypeChoice::Extension(
-                            ExtensionValue::try_from(serde_json::Value::Object(map))
-                                .map_err(de::Error::custom)?,
-                        ))
-                    }
-                }
-                serde_json::Value::String(s) => Ok(DomainTypeChoice::Text(s.into())),
-                serde_json::Value::Number(n) => {
-                    if n.is_u64() {
-                        Ok(DomainTypeChoice::Uint(n.as_u64().unwrap().into()))
-                    } else if n.is_i64() {
-                        Ok(DomainTypeChoice::Extension(ExtensionValue::Int(
-                            n.as_i64().unwrap().into(),
-                        )))
-                    } else {
-                        Err(de::Error::custom(
-                            "floating point DomainTypeChoice extensions not supported",
-                        ))
-                    }
-                }
-                value => Ok(DomainTypeChoice::Extension(
-                    value.try_into().map_err(de::Error::custom)?,
-                )),
-            }
-        } else {
-            match ciborium::Value::deserialize(deserializer)? {
-                ciborium::Value::Tag(tag, inner) => {
-                    // Re-serializing the inner Value so that we can deserialize it
-                    // into an appropriate type, once we figure out what that is
-                    // based on the tag.
-                    let mut buf: Vec<u8> = Vec::new();
-                    ciborium::into_writer(&inner, &mut buf).unwrap();
-
-                    match tag {
-                        111 => {
-                            let oid: ObjectIdentifier =
-                                ciborium::from_reader(buf.as_slice()).map_err(de::Error::custom)?;
-                            Ok(DomainTypeChoice::Oid(OidType::from(oid)))
-                        }
-                        37 => {
-                            let uuid: UuidType =
-                                ciborium::from_reader(buf.as_slice()).map_err(de::Error::custom)?;
-                            Ok(DomainTypeChoice::Uuid(TaggedUuidType::from(uuid)))
-                        }
-                        n => Ok(DomainTypeChoice::Extension(ExtensionValue::Tag(
-                            n,
-                            Box::new(
-                                ExtensionValue::try_from(inner.deref().to_owned())
-                                    .map_err(de::Error::custom)?,
-                            ),
-                        ))),
-                    }
-                }
-                ciborium::Value::Text(s) => Ok(DomainTypeChoice::Text(s.into())),
-                ciborium::Value::Integer(i) => {
-                    let val: i128 = i.into();
-                    if val >= 0 {
-                        Ok(DomainTypeChoice::Uint(val.into()))
-                    } else {
-                        Ok(DomainTypeChoice::Extension(ExtensionValue::Int(val.into())))
-                    }
-                }
-                value => Ok(DomainTypeChoice::Extension(
-                    value.try_into().map_err(de::Error::custom)?,
-                )),
-            }
-        }
-    }
-}
+pub type DomainType<'a> = EnvironmentMap<'a>;
 
 /// Record describing domain membership associations
 #[derive(Debug, From, Constructor, PartialEq, Eq, PartialOrd, Ord, Clone)]
 #[repr(C)]
 pub struct DomainMembershipTripleRecord<'a> {
     /// Domain identifier
-    pub domain_choice: DomainTypeChoice<'a>,
+    pub domain_id: DomainType<'a>,
     /// One or more member environments
-    pub environment_map: Vec<EnvironmentMap<'a>>,
+    pub members: Vec<DomainType<'a>>,
+}
+
+impl<'a> DomainMembershipTripleRecord<'a> {
+    fn acyclic(&self) -> Result<()> {
+        if graph::Graph::create(&[(&self.domain_id, self.members.as_slice())][..]).contains_cycle()
+        {
+            Err(TriplesError::CyclicDomainMembership.into())
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn contains_cycle(dmts: &[Self]) -> bool {
+        let arr: Vec<(&DomainType, &[DomainType])> = dmts
+            .iter()
+            .map(|dm| (&dm.domain_id, dm.members.as_slice()))
+            .collect();
+        graph::Graph::create(arr.as_slice()).contains_cycle()
+    }
 }
 
 impl Serialize for DomainMembershipTripleRecord<'_> {
@@ -4780,9 +4667,15 @@ impl Serialize for DomainMembershipTripleRecord<'_> {
     where
         S: Serializer,
     {
+        self.acyclic().map_err(S::Error::custom)?;
+        if self.members.is_empty() {
+            return Err(serde::ser::Error::custom(
+                "members must be non-empty in DMT",
+            ));
+        }
         let mut seq = serializer.serialize_seq(Some(2))?;
-        seq.serialize_element(&self.domain_choice)?;
-        seq.serialize_element(&self.environment_map)?;
+        seq.serialize_element(&self.domain_id)?;
+        seq.serialize_element(&self.members)?;
         seq.end()
     }
 }
@@ -4802,7 +4695,7 @@ impl<'de, 'a> Deserialize<'de> for DomainMembershipTripleRecord<'a> {
             type Value = DomainMembershipTripleRecord<'a>;
 
             fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
-                formatter.write_str("A sequence of [DomainTypeChoice, Vec<EnvironmentMap>]")
+                formatter.write_str("A sequence of [DomainTypeChoice, Vec<+EnvironmentMap>]")
             }
 
             fn visit_seq<A>(
@@ -4813,11 +4706,18 @@ impl<'de, 'a> Deserialize<'de> for DomainMembershipTripleRecord<'a> {
                 A: SeqAccess<'de>,
             {
                 let domain_choice = seq
-                    .next_element::<DomainTypeChoice>()?
+                    .next_element::<DomainType>()?
                     .ok_or_else(|| serde::de::Error::invalid_length(0, &self))?;
                 let environment_map = seq
                     .next_element::<Vec<EnvironmentMap>>()?
-                    .ok_or_else(|| serde::de::Error::invalid_length(0, &self))?;
+                    .ok_or_else(|| serde::de::Error::invalid_length(0, &self))
+                    .and_then(|v| {
+                        if v.is_empty() {
+                            Err(serde::de::Error::invalid_length(0, &self))
+                        } else {
+                            Ok(v)
+                        }
+                    })?;
                 Ok(DomainMembershipTripleRecord::new(
                     domain_choice,
                     environment_map,
@@ -4825,9 +4725,11 @@ impl<'de, 'a> Deserialize<'de> for DomainMembershipTripleRecord<'a> {
             }
         }
 
-        deserializer.deserialize_seq(DomainMembershipTripleRecordVisitor {
+        let dmt = deserializer.deserialize_seq(DomainMembershipTripleRecordVisitor {
             marker: PhantomData,
-        })
+        })?;
+        dmt.acyclic().map_err(D::Error::custom)?;
+        Ok(dmt)
     }
 }
 
@@ -6364,58 +6266,6 @@ mod test {
     }
 
     #[test]
-    fn test_domain_type_choice_serde() {
-        let test_cases = vec! [
-            SerdeTestCase{
-                value: DomainTypeChoice::Uint(1.into()),
-                expected_cbor: vec![0x01],
-                expected_json: "1",
-            },
-            SerdeTestCase{
-                value: DomainTypeChoice::Text("foo".into()),
-                expected_cbor: vec![
-                    0x63, // tstr(3)
-                      0x66, 0x6f, 0x6f, // "foo"
-                ],
-                expected_json: "\"foo\"",
-            },
-            SerdeTestCase{
-                value: DomainTypeChoice::Oid("1.2.3.4".try_into().unwrap()),
-                expected_cbor: vec![
-                    0xd8, 0x6f, // tag(111) [oid]
-                      0x43, // bstr(3)
-                        0x2a, 0x03, 0x04, // OID bytes
-                ],
-                expected_json: r#"{"type":"oid","value":"1.2.3.4"}"#,
-            },
-            SerdeTestCase{
-                value: DomainTypeChoice::Uuid("550e8400-e29b-41d4-a716-446655440000".try_into().unwrap()),
-                expected_cbor: vec![
-                    0xd8, 0x25, // tag(37) [uuid]
-                      0x50, // bstr(16)
-                        0x55, 0x0e, 0x84, 0x00, 0xe2, 0x9b, 0x41, 0xd4, // UUID bytes
-                        0xa7, 0x16, 0x44, 0x66, 0x55, 0x44, 0x00, 0x00,
-                ],
-                expected_json: r#"{"type":"uuid","value":"550e8400-e29b-41d4-a716-446655440000"}"#,
-            },
-            SerdeTestCase{
-                value: DomainTypeChoice::Extension(
-                    ExtensionValue::Tag(1337, Box::new(ExtensionValue::Bool(true))),
-                ),
-                expected_cbor: vec![
-                    0xd9, 0x05, 0x39, // tag(1337)
-                      0xf5, // true
-                ],
-                expected_json: r#"{"tag":1337,"value":true}"#,
-            }
-        ];
-
-        for tc in test_cases.into_iter() {
-            tc.run();
-        }
-    }
-
-    #[test]
     fn test_instance_id_type_choice_serde() {
         let test_cases = vec! [
             SerdeTestCase{
@@ -6479,6 +6329,322 @@ mod test {
 
         for tc in test_cases.into_iter() {
             tc.run();
+        }
+    }
+
+    #[test]
+    fn test_domain_triples() {
+        let env1 = EnvironmentMapBuilder::new()
+            .instance(InstanceIdTypeChoice::Bytes(TaggedBytes::from(
+                vec![1, 2].as_slice(),
+            )))
+            .build()
+            .unwrap();
+
+        let env2 = EnvironmentMapBuilder::new()
+            .instance(InstanceIdTypeChoice::Bytes(TaggedBytes::from(
+                vec![2, 3].as_slice(),
+            )))
+            .build()
+            .unwrap();
+
+        let env3 = EnvironmentMapBuilder::new()
+            .instance(InstanceIdTypeChoice::Bytes(TaggedBytes::from(
+                vec![4, 5].as_slice(),
+            )))
+            .build()
+            .unwrap();
+
+        let env4 = EnvironmentMapBuilder::new()
+            .instance(InstanceIdTypeChoice::Bytes(TaggedBytes::from(
+                vec![6, 7].as_slice(),
+            )))
+            .build()
+            .unwrap();
+
+        let env5 = EnvironmentMapBuilder::new()
+            .instance(InstanceIdTypeChoice::Bytes(TaggedBytes::from(
+                vec![8, 9].as_slice(),
+            )))
+            .build()
+            .unwrap();
+
+        let env6 = EnvironmentMapBuilder::new()
+            .instance(InstanceIdTypeChoice::Bytes(TaggedBytes::from(
+                vec![10, 11].as_slice(),
+            )))
+            .build()
+            .unwrap();
+
+        let env7 = EnvironmentMapBuilder::new()
+            .instance(InstanceIdTypeChoice::Bytes(TaggedBytes::from(
+                vec![12, 13].as_slice(),
+            )))
+            .build()
+            .unwrap();
+
+        let env8 = EnvironmentMapBuilder::new()
+            .instance(InstanceIdTypeChoice::Bytes(TaggedBytes::from(
+                vec![13, 14].as_slice(),
+            )))
+            .build()
+            .unwrap();
+
+        let no_cycle = vec![
+            TrustDependencyTripleRecord {
+                domain_id: env1.clone(),
+                trustees: vec![env2.clone(), env3.clone()],
+            },
+            TrustDependencyTripleRecord {
+                domain_id: env2.clone(),
+                trustees: vec![env4.clone()],
+            },
+            TrustDependencyTripleRecord {
+                domain_id: env3.clone(),
+                trustees: vec![env7.clone(), env8.clone()],
+            },
+            TrustDependencyTripleRecord {
+                domain_id: env4.clone(),
+                trustees: vec![env5.clone(), env6.clone()],
+            },
+        ];
+
+        let cycle = vec![
+            TrustDependencyTripleRecord {
+                domain_id: env1.clone(),
+                trustees: vec![env2.clone(), env3.clone()],
+            },
+            TrustDependencyTripleRecord {
+                domain_id: env2.clone(),
+                trustees: vec![env4.clone()],
+            },
+            TrustDependencyTripleRecord {
+                domain_id: env4.clone(),
+                trustees: vec![env1.clone()],
+            },
+        ];
+
+        assert!(!TrustDependencyTripleRecord::contains_cycle(&no_cycle));
+        assert!(TrustDependencyTripleRecord::contains_cycle(&cycle));
+
+        let no_cycle = vec![
+            DomainMembershipTripleRecord {
+                domain_id: env1.clone(),
+                members: vec![env2.clone(), env3.clone()],
+            },
+            DomainMembershipTripleRecord {
+                domain_id: env2.clone(),
+                members: vec![env4.clone()],
+            },
+            DomainMembershipTripleRecord {
+                domain_id: env3.clone(),
+                members: vec![env7.clone(), env8.clone()],
+            },
+            DomainMembershipTripleRecord {
+                domain_id: env4.clone(),
+                members: vec![env5.clone(), env6.clone()],
+            },
+        ];
+
+        let cycle = vec![
+            DomainMembershipTripleRecord {
+                domain_id: env1.clone(),
+                members: vec![env2.clone(), env3.clone()],
+            },
+            DomainMembershipTripleRecord {
+                domain_id: env2.clone(),
+                members: vec![env4.clone()],
+            },
+            DomainMembershipTripleRecord {
+                domain_id: env4.clone(),
+                members: vec![env1.clone()],
+            },
+        ];
+
+        assert!(!DomainMembershipTripleRecord::contains_cycle(&no_cycle));
+        assert!(DomainMembershipTripleRecord::contains_cycle(&cycle));
+
+        let empty_trustees = TrustDependencyTripleRecord {
+            domain_id: env1.clone(),
+            trustees: vec![],
+        };
+
+        let empty_members = DomainMembershipTripleRecord {
+            domain_id: env1.clone(),
+            members: vec![],
+        };
+
+        let mut buff = Vec::new();
+        assert!(ciborium::into_writer(&empty_trustees, &mut buff).is_err());
+        assert!(ciborium::into_writer(&empty_members, &mut buff).is_err());
+
+        let empty_members_cbor: Vec<u8> = vec![
+            0x82, // array(2)
+              0xa1, // map(1)
+                0x01, // key: 1 [instance]
+                0xd9, 0x02, 0x30, // value: tag(560) [tagged-bytes]
+                  0x43, // bstr(3)
+                    0x04, 0x05, 0x06,
+              0x80, // array(0)
+        ];
+
+        let tdt_res = ciborium::from_reader::<TrustDependencyTripleRecord, &[u8]>(
+            empty_members_cbor.as_slice(),
+        );
+        assert!(tdt_res.is_err());
+
+        let dmt_res = ciborium::from_reader::<DomainMembershipTripleRecord, &[u8]>(
+            empty_members_cbor.as_slice(),
+        );
+        assert!(dmt_res.is_err());
+    }
+}
+
+mod graph {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    pub struct Graph<'a, T> {
+        adj_map: BTreeMap<&'a T, BTreeSet<&'a T>>,
+    }
+
+    impl<'x, T> Graph<'x, T>
+    where
+        T: Eq + Ord + std::fmt::Debug,
+    {
+        pub fn create(adj_list: &'x [(&'x T, &'x [T])]) -> Self {
+            let mut m: BTreeMap<&T, BTreeSet<&T>> = BTreeMap::new();
+            for (k, v) in adj_list {
+                if let Some(n_set) = m.get_mut(k) {
+                    for i in v.iter() {
+                        n_set.insert(i);
+                    }
+                } else {
+                    m.insert(k, v.iter().collect());
+                }
+            }
+            Self { adj_map: m }
+        }
+
+        fn neighbours(&'x self, pt: &T) -> Option<&'x BTreeSet<&'x T>> {
+            self.adj_map.get(pt)
+        }
+
+        // DFS on the graph to detect cycles
+        pub fn contains_cycle(&'x self) -> bool {
+            let start = self.adj_map.keys();
+            let mut visited = BTreeSet::new();
+            for &s in start {
+                let mut path = BTreeSet::new();
+                if self.cyclic_path(s, &mut path, &mut visited) {
+                    return true;
+                }
+            }
+            false
+        }
+
+        fn cyclic_path<'d>(
+            &'x self,
+            pt: &'x T,
+            path: &'d mut BTreeSet<&'x T>,
+            visited: &'d mut BTreeSet<&'x T>,
+        ) -> bool {
+            if !path.insert(pt) {
+                // path already contains pt
+                return true;
+            }
+            if !visited.insert(pt) {
+                // already visited in DFS
+                // no cycle reachable from pt
+                path.remove(pt);
+                return false;
+            }
+            let Some(neighbours) = self.neighbours(pt) else {
+                path.remove(pt);
+                return false;
+            };
+            for n in neighbours.iter() {
+                if self.cyclic_path(n, path, visited) {
+                    return true;
+                }
+            }
+            path.remove(pt);
+            false
+        }
+    }
+
+    #[cfg(test)]
+    mod test {
+        use super::*;
+
+        #[test]
+        fn t1() {
+            let no_cycle = &[
+                (&1, &[2_i32, 3, 4][..]),
+                (&4, &[5, 6, 7]),
+                (&6, &[8, 9]),
+                (&8, &[10, 11]),
+            ][..];
+
+            let no_cycle2 = &[
+                (&1, &[2_i32, 3, 4][..]),
+                (&4, &[5, 6, 7]),
+                (&6, &[8, 9]),
+                (&8, &[10, 11, 5]),
+            ][..];
+
+            let no_cycle3 = &[(&1, &[2, 3][..]), (&2, &[4]), (&3, &[4])][..];
+
+            let no_cycle4 = &[
+                (&1, &[2, 3][..]),
+                (&2, &[4]),
+                (&3, &[4]),
+                (&4, &[5, 6]),
+                (&5, &[7]),
+                (&6, &[7]),
+            ][..];
+
+            let cycle = &[
+                (&1, &[2_i32][..]),
+                (&2, &[3]),
+                (&3, &[1]),
+                (&1, &[10, 20]),
+                (&11, &[12, 13]),
+            ][..];
+
+            let cycle2 = &[
+                (&1, &[2_i32][..]),
+                (&2, &[3]),
+                (&3, &[4]),
+                (&4, &[1, 5, 6]),
+                (&5, &[7]),
+            ][..];
+
+            let cycle3 = &[
+                (&1, &[2_i32][..]),
+                (&2, &[3]),
+                (&3, &[4]),
+                (&4, &[5, 6]),
+                (&5, &[1]),
+            ][..];
+
+            let empty = Graph::<i32> {
+                adj_map: BTreeMap::new(),
+            };
+
+            let self_loop = &[(&1, &[1][..])][..];
+
+            let degree_zero = &[(&1, &[][..]), (&2, &[])][..];
+
+            assert!(Graph::create(cycle).contains_cycle());
+            assert!(Graph::create(cycle2).contains_cycle());
+            assert!(Graph::create(cycle3).contains_cycle());
+            assert!(!Graph::create(no_cycle).contains_cycle());
+            assert!(!Graph::create(no_cycle2).contains_cycle());
+            assert!(!Graph::create(no_cycle3).contains_cycle());
+            assert!(!Graph::create(no_cycle4).contains_cycle());
+            assert!(!empty.contains_cycle());
+            assert!(Graph::create(self_loop).contains_cycle());
+            assert!(!Graph::create(degree_zero).contains_cycle());
         }
     }
 }
