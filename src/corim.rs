@@ -2020,6 +2020,8 @@ impl TryFrom<CoseSign1> for SignedCorim<'_> {
             return Err(CorimError::custom("CoseSign1 does not contain a payload"));
         }
 
+        sign1_check_crit(&value)?;
+
         sign1_check_content_type(&value).map_err(CorimError::custom)?;
 
         let alg = sign1_extract_alg(&value).map_err(CorimError::custom)?;
@@ -2170,39 +2172,112 @@ fn sign1_extract_meta<'a>(sign1: &CoseSign1) -> Result<CorimMetaMap<'a>, CorimEr
 const X5CHAIN: i64 = coset::iana::HeaderParameter::X5Chain as i64;
 const X5CHAIN_LABEL: coset::Label = coset::Label::Int(X5CHAIN);
 
+fn header_value<'h>(
+    header: &'h coset::Header,
+    label: &coset::Label,
+) -> Option<&'h ciborium::Value> {
+    header
+        .rest
+        .iter()
+        .find_map(|(l, v)| (l == label).then_some(v))
+}
+
+/// Extract the x5chain header parameter (RFC 9360).
+///
+/// x5chain may be carried in either the protected or the unprotected header bucket, but not
+/// in both. RFC 9360 encodes a single certificate as a bstr and several as an array of
+/// bstrs. A one-element array, which this crate's builder used to emit, is accepted too.
 fn sign1_extract_x5chain(sign1: &CoseSign1) -> Result<Option<OneOrMore<Bytes>>, CorimError> {
-    for (label, value) in sign1.protected.header.rest.iter() {
-        match label {
-            &X5CHAIN_LABEL => match value {
-                ciborium::Value::Bytes(bytes) => {
-                    return Ok(Some(OneOrMore::One(bytes.as_slice().into())))
-                }
-                ciborium::Value::Array(ref vec)
-                    if vec.iter().all(|v| matches!(v, ciborium::Value::Bytes(_))) =>
-                {
-                    return Ok(Some(OneOrMore::More(
-                        vec.iter()
-                            .map(|v| match v {
-                                ciborium::Value::Bytes(v) => Bytes::from(v.clone()),
-                                _ => panic!("should not get here becase of matches! above"),
-                            })
-                            .collect(),
-                    )))
-                }
-                value => {
-                    return Err(CorimError::InvalidCoseHeader(
-                        X5CHAIN,
-                        "X5Chain".to_string(),
-                        format!("{:?}", value),
-                    ))
-                }
-            },
-            coset::Label::Int(_) => (),
-            coset::Label::Text(_) => (),
+    let invalid = |msg: String| CorimError::InvalidCoseHeader(X5CHAIN, "x5chain".to_string(), msg);
+
+    let value = match (
+        header_value(&sign1.protected.header, &X5CHAIN_LABEL),
+        header_value(&sign1.unprotected, &X5CHAIN_LABEL),
+    ) {
+        (Some(_), Some(_)) => {
+            return Err(invalid(
+                "present in both the protected and the unprotected header".to_string(),
+            ))
+        }
+        (Some(value), None) | (None, Some(value)) => value,
+        (None, None) => return Ok(None),
+    };
+
+    match value {
+        ciborium::Value::Bytes(bytes) => Ok(Some(OneOrMore::One(bytes.as_slice().into()))),
+        ciborium::Value::Array(vec) if vec.is_empty() => Err(invalid(
+            "an empty array is not a certificate chain".to_string(),
+        )),
+        ciborium::Value::Array(vec) => vec
+            .iter()
+            .map(|v| match v {
+                ciborium::Value::Bytes(v) => Ok(Bytes::from(v.as_slice())),
+                v => Err(invalid(format!("{:?}", v))),
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map(|certs| Some(OneOrMore::More(certs))),
+        value => Err(invalid(format!("{:?}", value))),
+    }
+}
+
+const CRIT: i64 = coset::iana::HeaderParameter::Crit as i64;
+
+const ALG: i64 = coset::iana::HeaderParameter::Alg as i64;
+const CONTENT_TYPE: i64 = coset::iana::HeaderParameter::ContentType as i64;
+const KID: i64 = coset::iana::HeaderParameter::Kid as i64;
+
+/// Header parameters processed when decoding and verifying a [SignedCorim]. A parameter listed
+/// in `crit` must be one of these.
+///
+/// RFC 9052 also defines IV (5) and Partial IV (6). They have no meaning for COSE_Sign1 and
+/// aren't processed, so `crit` listing them is rejected. RFC 9052 says labels 0 to 7 SHOULD be
+/// omitted from `crit` anyway.
+const PROCESSED_HEADER_PARAMETERS: &[i64] = &[ALG, CONTENT_TYPE, KID, META, X5CHAIN];
+
+/// Whether the protected header contains the header parameter `label`.
+fn protected_header_has(header: &coset::Header, label: i64) -> bool {
+    match label {
+        ALG => header.alg.is_some(),
+        CONTENT_TYPE => header.content_type.is_some(),
+        KID => !header.key_id.is_empty(),
+        label => header_value(header, &coset::Label::Int(label)).is_some(),
+    }
+}
+
+/// Process the `crit` header parameter (RFC 9052, section 3.1): it must be in the protected
+/// header, and every parameter it lists must be one this crate processes, and be in the
+/// protected header too.
+fn sign1_check_crit(sign1: &CoseSign1) -> Result<(), CorimError> {
+    let invalid = |msg: String| CorimError::InvalidCoseHeader(CRIT, "crit".to_string(), msg);
+
+    if !sign1.unprotected.crit.is_empty() {
+        return Err(invalid("must be in the protected header".to_string()));
+    }
+
+    for label in &sign1.protected.header.crit {
+        let processed = match label {
+            coset::RegisteredLabelWithPrivate::Assigned(p) => Some(p.to_i64()),
+            coset::RegisteredLabelWithPrivate::PrivateUse(i) => Some(*i),
+            coset::RegisteredLabelWithPrivate::Text(_) => None,
+        }
+        .filter(|label| PROCESSED_HEADER_PARAMETERS.contains(label));
+
+        let Some(processed) = processed else {
+            return Err(invalid(format!(
+                "critical header parameter {:?} is not supported",
+                label
+            )));
+        };
+
+        if !protected_header_has(&sign1.protected.header, processed) {
+            return Err(invalid(format!(
+                "critical header parameter {:?} is not in the protected header",
+                label
+            )));
         }
     }
 
-    Ok(None)
+    Ok(())
 }
 
 #[derive(Debug, Default)]
@@ -2244,7 +2319,23 @@ impl<'a> SignedCorimBuilder<'a> {
         self
     }
 
-    pub fn build_and_sign<S: CoseSigner>(self, signer: S) -> Result<SignedCorim<'a>, CorimError> {
+    pub fn build_and_sign<S: CoseSigner>(
+        mut self,
+        signer: S,
+    ) -> Result<SignedCorim<'a>, CorimError> {
+        // RFC 9360: a single certificate is encoded as a bstr, not as an array.
+        self.x5chain = match self.x5chain {
+            Some(OneOrMore::More(certs)) if certs.is_empty() => {
+                return Err(CorimError::custom(
+                    "x5chain must contain at least one certificate",
+                ))
+            }
+            Some(OneOrMore::More(mut certs)) if certs.len() == 1 => {
+                Some(OneOrMore::One(certs.remove(0)))
+            }
+            x5chain => x5chain,
+        };
+
         if self.alg.is_none() {
             return Err(CorimError::unset_mandatory_field("SignedCorim", "alg"));
         }
@@ -3205,47 +3296,43 @@ mod tests {
         }
     }
 
+    /// Signs with a fixed signature, and accepts any signature.
+    struct FakeSigner {}
+
+    impl CoseKeyOwner for FakeSigner {
+        fn to_cose_key(&self) -> CoseKey {
+            CoseKey {
+                kty: crate::core::CoseKty::Ec2,
+                kid: None,
+                alg: Some(crate::core::CoseAlgorithm::ES256),
+                key_ops: Some(vec![
+                    crate::core::CoseKeyOperation::Sign,
+                    crate::core::CoseKeyOperation::Verify,
+                ]),
+                base_iv: None,
+                crv: None,
+                x: None,
+                y: None,
+                d: None,
+                k: None,
+            }
+        }
+    }
+
+    impl CoseSigner for FakeSigner {
+        fn sign(&self, _: CoseAlgorithm, _: &[u8]) -> Result<Vec<u8>, CorimError> {
+            Ok(vec![0xde, 0xad, 0xbe, 0xef])
+        }
+    }
+
+    impl CoseVerifier for FakeSigner {
+        fn verify_signature(&self, _: CoseAlgorithm, _: &[u8], _: &[u8]) -> Result<(), CorimError> {
+            Ok(())
+        }
+    }
+
     #[test]
     fn test_signed_deserialize_and_verify() {
-        struct FakeSigner {}
-
-        impl CoseKeyOwner for FakeSigner {
-            fn to_cose_key(&self) -> CoseKey {
-                CoseKey {
-                    kty: crate::core::CoseKty::Ec2,
-                    kid: None,
-                    alg: Some(crate::core::CoseAlgorithm::ES256),
-                    key_ops: Some(vec![
-                        crate::core::CoseKeyOperation::Sign,
-                        crate::core::CoseKeyOperation::Verify,
-                    ]),
-                    base_iv: None,
-                    crv: None,
-                    x: None,
-                    y: None,
-                    d: None,
-                    k: None,
-                }
-            }
-        }
-
-        impl CoseSigner for FakeSigner {
-            fn sign(&self, _: CoseAlgorithm, _: &[u8]) -> Result<Vec<u8>, CorimError> {
-                Ok(vec![0xde, 0xad, 0xbe, 0xef])
-            }
-        }
-
-        impl CoseVerifier for FakeSigner {
-            fn verify_signature(
-                &self,
-                _: CoseAlgorithm,
-                _: &[u8],
-                _: &[u8],
-            ) -> Result<(), CorimError> {
-                Ok(())
-            }
-        }
-
         let env = EnvironmentMapBuilder::default()
             .instance(InstanceIdTypeChoice::Bytes(
                 [0x01, 0x02, 0x03].as_slice().into(),
@@ -3424,6 +3511,218 @@ mod tests {
         assert_eq!(signed_de.corim_map.id.as_str().unwrap(), "foo");
 
         signed_de.verify_signature(verifier).unwrap();
+    }
+
+    mod signed_headers {
+        use super::super::*;
+        use super::FakeSigner;
+        use coset::TaggedCborSerializable as _;
+
+        fn testdata(name: &str) -> std::fs::File {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("testdata")
+                .join(name);
+            std::fs::File::open(path).unwrap()
+        }
+
+        fn build(x5chain: Option<OneOrMore<Bytes>>) -> Result<SignedCorim<'static>, CorimError> {
+            let mut builder = SignedCorimBuilder::new()
+                .alg(CoseAlgorithm::ES256)
+                .kid(b"kid".to_vec())
+                .meta(CorimMetaMap::from_json(testdata("meta.json")).unwrap())
+                .corim_map(CorimMap::from_json(testdata("good-corim.json")).unwrap());
+            if let Some(x5chain) = x5chain {
+                builder = builder.x5chain(x5chain);
+            }
+            builder.build_and_sign(FakeSigner {})
+        }
+
+        /// A signed CoRIM without x5chain, as a [CoseSign1] whose headers can be edited.
+        fn sign1() -> CoseSign1 {
+            let mut sign1 = CoseSign1::from(build(None).unwrap());
+            // Re-encode the protected header from the edited fields.
+            sign1.protected.original_data = None;
+            sign1
+        }
+
+        fn decode(sign1: CoseSign1) -> Result<SignedCorim<'static>, CorimError> {
+            // Round-trip through CBOR so that edits of the protected header are encoded.
+            let cbor = sign1.to_tagged_vec().unwrap();
+            let sign1 = CoseSign1::from_tagged_slice(&cbor).unwrap();
+            SignedCorim::try_from(sign1)
+        }
+
+        fn cert(n: u8) -> Bytes {
+            vec![n; 4].into()
+        }
+
+        fn bstr(n: u8) -> ciborium::Value {
+            ciborium::Value::Bytes(vec![n; 4])
+        }
+
+        fn assert_x5chain_error(err: CorimError, needle: &str) {
+            let msg = err.to_string();
+            assert!(
+                msg.contains("x5chain") && msg.contains(needle),
+                "unexpected error: {msg}"
+            );
+        }
+
+        #[test]
+        fn x5chain_in_protected_header() {
+            let mut sign1 = sign1();
+            sign1.protected.header.rest.push((X5CHAIN_LABEL, bstr(1)));
+            let signed = decode(sign1).unwrap();
+            assert_eq!(signed.x5chain, Some(OneOrMore::One(cert(1))));
+        }
+
+        #[test]
+        fn x5chain_in_unprotected_header() {
+            let mut sign1 = sign1();
+            sign1.unprotected.rest.push((
+                X5CHAIN_LABEL,
+                ciborium::Value::Array(vec![bstr(1), bstr(2)]),
+            ));
+            let signed = decode(sign1).unwrap();
+            assert_eq!(
+                signed.x5chain,
+                Some(OneOrMore::More(vec![cert(1), cert(2)]))
+            );
+            signed.verify_signature(FakeSigner {}).unwrap();
+        }
+
+        #[test]
+        fn x5chain_in_both_headers_rejected() {
+            let mut sign1 = sign1();
+            sign1.protected.header.rest.push((X5CHAIN_LABEL, bstr(1)));
+            sign1.unprotected.rest.push((X5CHAIN_LABEL, bstr(1)));
+            assert_x5chain_error(decode(sign1).unwrap_err(), "both");
+        }
+
+        #[test]
+        fn x5chain_non_bstr_rejected() {
+            let mut sign1 = sign1();
+            sign1.protected.header.rest.push((
+                X5CHAIN_LABEL,
+                ciborium::Value::Array(vec![bstr(1), ciborium::Value::Integer(2.into())]),
+            ));
+            assert_x5chain_error(decode(sign1).unwrap_err(), "Integer");
+
+            let mut sign1 = self::sign1();
+            sign1
+                .unprotected
+                .rest
+                .push((X5CHAIN_LABEL, ciborium::Value::Text("cert".into())));
+            assert_x5chain_error(decode(sign1).unwrap_err(), "Text");
+        }
+
+        #[test]
+        fn x5chain_single_element_array_accepted() {
+            let mut sign1 = sign1();
+            sign1
+                .protected
+                .header
+                .rest
+                .push((X5CHAIN_LABEL, ciborium::Value::Array(vec![bstr(1)])));
+            let signed = decode(sign1).unwrap();
+            assert_eq!(signed.x5chain, Some(OneOrMore::More(vec![cert(1)])));
+        }
+
+        #[test]
+        fn x5chain_empty_array_rejected() {
+            let mut sign1 = sign1();
+            sign1
+                .unprotected
+                .rest
+                .push((X5CHAIN_LABEL, ciborium::Value::Array(vec![])));
+            assert_x5chain_error(decode(sign1).unwrap_err(), "empty array");
+        }
+
+        #[test]
+        fn builder_encodes_single_certificate_as_bstr() {
+            let signed = build(Some(OneOrMore::More(vec![cert(1)]))).unwrap();
+            assert_eq!(signed.x5chain, Some(OneOrMore::One(cert(1))));
+
+            let sign1 = CoseSign1::from(signed);
+            assert_eq!(
+                header_value(&sign1.protected.header, &X5CHAIN_LABEL),
+                Some(&bstr(1))
+            );
+            decode(sign1).unwrap();
+        }
+
+        #[test]
+        fn builder_rejects_empty_x5chain() {
+            assert!(build(Some(OneOrMore::More(vec![]))).is_err());
+        }
+
+        #[test]
+        fn crit_with_processed_parameters_accepted() {
+            let mut sign1 = sign1();
+            sign1.protected.header.rest.push((X5CHAIN_LABEL, bstr(1)));
+            sign1.protected.header.crit = [
+                coset::iana::HeaderParameter::Alg,
+                coset::iana::HeaderParameter::ContentType,
+                coset::iana::HeaderParameter::Kid,
+                coset::iana::HeaderParameter::X5Chain,
+            ]
+            .map(coset::RegisteredLabelWithPrivate::Assigned)
+            .to_vec();
+            decode(sign1).unwrap();
+        }
+
+        #[test]
+        fn crit_with_parameter_not_in_protected_header_rejected() {
+            let x5chain_crit = vec![coset::RegisteredLabelWithPrivate::Assigned(
+                coset::iana::HeaderParameter::X5Chain,
+            )];
+            for x5chain_unprotected in [false, true] {
+                let mut sign1 = sign1();
+                if x5chain_unprotected {
+                    sign1.unprotected.rest.push((X5CHAIN_LABEL, bstr(1)));
+                }
+                sign1.protected.header.crit = x5chain_crit.clone();
+                let err = decode(sign1).unwrap_err();
+                assert!(
+                    matches!(err, CorimError::InvalidCoseHeader(CRIT, _, ref msg) if msg.contains("not in the protected header")),
+                    "unexpected error: {err}"
+                );
+            }
+        }
+
+        #[test]
+        fn crit_with_unprocessed_parameter_rejected() {
+            let unprocessed = [
+                coset::RegisteredLabelWithPrivate::Assigned(coset::iana::HeaderParameter::Iv),
+                coset::RegisteredLabelWithPrivate::Assigned(
+                    coset::iana::HeaderParameter::CwtClaims,
+                ),
+                coset::RegisteredLabelWithPrivate::PrivateUse(-65537),
+                coset::RegisteredLabelWithPrivate::Text("ext".to_string()),
+            ];
+            for label in unprocessed {
+                let mut sign1 = sign1();
+                sign1.protected.header.crit = vec![label];
+                let err = decode(sign1).unwrap_err();
+                assert!(
+                    matches!(err, CorimError::InvalidCoseHeader(CRIT, _, ref msg) if msg.contains("not supported")),
+                    "unexpected error: {err}"
+                );
+            }
+        }
+
+        #[test]
+        fn crit_in_unprotected_header_rejected() {
+            let mut sign1 = sign1();
+            sign1.unprotected.crit = vec![coset::RegisteredLabelWithPrivate::Assigned(
+                coset::iana::HeaderParameter::Alg,
+            )];
+            let err = decode(sign1).unwrap_err();
+            assert!(
+                matches!(err, CorimError::InvalidCoseHeader(CRIT, _, ref msg) if msg.contains("protected")),
+                "unexpected error: {err}"
+            );
+        }
     }
 
     #[test]
