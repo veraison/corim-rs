@@ -1226,6 +1226,40 @@ mod tests {
     }
 
     #[test]
+    fn signed_corim_verify_with_x5chain_unprotected_header() {
+        use crate::corim::CoseSigner as _;
+        use coset::{CoseSign1, TaggedCborSerializable as _};
+
+        let cbor = build_signed_x5chain_corim_from_test_certs(&["int.cert.pem"]);
+        let mut sign1 = CoseSign1::from_tagged_slice(&cbor).unwrap();
+
+        // Move x5chain to the unprotected header and sign again.
+        let x5chain_label = coset::Label::Int(coset::iana::HeaderParameter::X5Chain as i64);
+        let pos = sign1
+            .protected
+            .header
+            .rest
+            .iter()
+            .position(|(label, _)| label == &x5chain_label)
+            .unwrap();
+        let x5chain = sign1.protected.header.rest.remove(pos);
+        sign1.unprotected.rest.push(x5chain);
+        sign1.protected.original_data = None;
+
+        let signer_pem = std::fs::read(cert_path("key.priv.pem")).unwrap();
+        let signer = OpensslSigner::private_key_from_pem(&signer_pem).unwrap();
+        sign1.signature = signer
+            .sign(CoseAlgorithm::ES256, &sign1.tbs_data(&[]))
+            .unwrap();
+
+        let signed = signed_from_cbor(&sign1.to_tagged_vec().unwrap());
+        assert_eq!(signed.x509_certificate_ders().unwrap().len(), 2);
+        signed
+            .verify_with_x5chain(&trust_anchors_with_test_anchor())
+            .unwrap();
+    }
+
+    #[test]
     fn signed_corim_verify_with_x5chain_intermediate_only_chain() {
         let cbor = build_signed_x5chain_corim_from_test_certs(&["int.cert.pem"]);
         let signed = signed_from_cbor(&cbor);
